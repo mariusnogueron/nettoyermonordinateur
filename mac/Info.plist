@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>fr.mariusnogueron.nettoyermonordinateur</string>
+	<key>CFBundleName</key><string>NettoyerMonOrdinateur</string>
+	<key>CFBundleDisplayName</key><string>NettoyerMonOrdinateur</string>
+	<key>CFBundleExecutable</key><string>NettoyerMonOrdinateur</string>
+	<key>CFBundleIconFile</key><string>NettoyerMonOrdinateur</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
+	<key>CFBundleVersion</key><string>@DATE@</string>
+	<key>CFBundleDevelopmentRegion</key><string>fr</string>
+	<key>CFBundleLocalizations</key><array><string>fr</string></array>
+	<key>LSMinimumSystemVersion</key><string>15.0</string>
+	<key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+	<key>NSPrincipalClass</key><string>NSApplication</string>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSSupportsAutomaticTermination</key><false/>
+	<key>NSDownloadsFolderUsageDescription</key><string>NettoyerMonOrdinateur y cherche les installateurs et les archives oubliés. Rien n’est supprimé sans toi.</string>
+	<key>NSDocumentsFolderUsageDescription</key><string>NettoyerMonOrdinateur y mesure les gros fichiers. Rien n’est supprimé sans toi.</string>
+	<key>NSDesktopFolderUsageDescription</key><string>NettoyerMonOrdinateur y mesure les gros fichiers. Rien n’est supprimé sans toi.</string>
+</dict>
+</plist>
