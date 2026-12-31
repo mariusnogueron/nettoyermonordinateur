@@ -45,6 +45,12 @@ private func dossierDuSysteme(_ lequel: Int32) -> String {
   return vraiChemin(String(cString: b)) ?? String(cString: b)
 }
 
+extension StringProtocol where SubSequence == Substring, UTF8View: BidirectionalCollection {
+  /// Le dossier au-dessus de ce chemin absolu, ou rien s'il est à la racine. `NSString` le dit aussi, mais rend un texte que Swift doit
+  /// ensuite relire lettre par lettre : sur des milliers de chemins, cela se voit.
+  var dossier: Substring? { utf8.lastIndex(of: UInt8(ascii: "/")).flatMap { $0 > startIndex ? self[..<$0] : nil } }
+}
+
 public func vraiChemin(_ chemin: String) -> String? {
   guard let r = realpath(chemin, nil) else { return nil }
   defer { free(r) }
@@ -60,11 +66,19 @@ public struct Disque: Sendable, Equatable {
 
   public static func lire(_ chemin: String = Lieux.duMac.volume) -> Disque {
     let v = try? URL(fileURLWithPath: chemin).resourceValues(forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
-    var s = statfs()
-    statfs(chemin, &s)
-    let libre = Int64(s.f_bavail) * Int64(s.f_bsize)
+    let libre = libre(chemin)
     return Disque(total: Int64(v?.volumeTotalCapacity ?? 0), libre: libre, annonce: max(libre, v?.volumeAvailableCapacityForImportantUsage ?? 0))
   }
+
+  /// Seulement ce qui est libre. macOS le sait sans chercher ; ce qu'annonce le Finder, il le demande à un autre programme, et l'affichage
+  /// attendrait la réponse.
+  public static func libre(_ chemin: String) -> Int64 {
+    var s = statfs()
+    return statfs(chemin, &s) == 0 ? Int64(s.f_bavail) * Int64(s.f_bsize) : 0
+  }
+
+  /// Le même disque, avec cette place libre.
+  public func avec(libre: Int64) -> Disque { Disque(total: total, libre: libre, annonce: annonce + libre - self.libre) }
 }
 
 extension Int64 {

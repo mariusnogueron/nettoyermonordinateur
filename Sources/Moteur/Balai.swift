@@ -2,6 +2,7 @@
 /// qui s'en sert, parce que du temps a passé depuis l'analyse.
 import Darwin
 import Foundation
+import Synchronization
 
 public struct Echec: Codable, Hashable, Sendable {
   public let chemin: String
@@ -58,10 +59,7 @@ public final class Balai: @unchecked Sendable {
   private let volume: String
   private let relever: @Sendable () -> Occupation
   private let jeter: @Sendable (String) throws -> String
-  private let equipe = Equipe<(Int, String)>()
-  private let verrou = NSLock()
-  private var arrete = false
-  private var faits = 0
+  private let equipe = Equipe<Tache>()
 
   /// `secours` met à la corbeille ce que macOS ne laisse partir qu'avec un mot de passe, et dit où c'est allé.
   public convenience init(_ lieux: Lieux = .duMac, secours: @escaping @Sendable (String) -> String? = { _ in nil }) {
@@ -101,53 +99,52 @@ public final class Balai: @unchecked Sendable {
   }
 
   /// Le nombre de fichiers déjà supprimés.
-  public var avancement: Int { verrou.withLock { faits } }
-
-  public func arreter() {
-    verrou.withLock { arrete = true }
-    equipe.arreter()
-  }
+  public var avancement: Int { equipe.avancement }
+  public func arreter() { equipe.arreter() }
 
   /// Bloque jusqu'à la fin : à appeler hors du fil principal.
   public func balayer(_ lots: [Lot]) -> Passage {
     let occupation = relever()
-    let avant = Disque.lire(volume).libre
+    let avant = Disque.libre(volume)
     var echecs: [Echec] = []
     var corbeilles = [[String: String]](repeating: [:], count: lots.count)
-    var aEffacer: [(Int, String)] = []
+    var demandes: [Demande] = []
 
     for (i, lot) in lots.enumerated() {
       if let app = lot.apps.first(where: { occupation.enMarche($0.chemin) }) {
         echecs.append(Echec(chemin: lot.titre, raison: "\(app.nom) est ouvert."))
         continue
       }
+      if lot.sort == .efface {
+        demandes += lot.chemins.map { Demande($0, lot: i) }
+        continue
+      }
       for (rang, chemin) in lot.chemins.enumerated() {
         let combien = echecs.count
-        if let refus = garde.refus(chemin, lot.sort) {
-          // Déjà disparu : c'est ce qu'on voulait.
-          if access(chemin, F_OK) == 0 { echecs.append(Echec(chemin: chemin, raison: refus)) }
-        } else if let p = occupation.occupant(chemin) {
-          echecs.append(Echec(chemin: chemin, raison: "\(p.programme) s’en sert."))
-        } else if lot.sort == .efface {
-          aEffacer.append((i, chemin))
-        } else {
+        switch voie(chemin, lot.sort, occupation) {
+        case .libre:
           do { corbeilles[i][chemin] = try jeter(chemin) } catch {
             echecs.append(Echec(chemin: chemin, raison: error.localizedDescription))
           }
+        case .disparu: break
+        case .fermee(let raison): echecs.append(Echec(chemin: chemin, raison: raison))
         }
         if lot.solidaire, rang == 0, echecs.count > combien { break }
       }
     }
 
+    equipe.visiter(demandes.map(Tache.demande), fils: 4, etat: { [Echec]() }) { tache, rates, _, suite in
+      self.effacer(tache, occupation, &rates, &suite)
+    } rendre: {
+      echecs += $0
+    }
     var effaces = [[String]](repeating: [], count: lots.count)
-    equipe.visiter(aEffacer, fils: 4, etat: { ([(Int, String)](), [Echec]()) }) { tache, etat, _, _ in
-      var rates: [Echec] = []
-      self.effacer(tache.1, &rates)
-      if rates.isEmpty { etat.0.append(tache) } else { etat.1 += rates }
-      return 1
-    } rendre: { etat in
-      for (i, chemin) in etat.0 { effaces[i].append(chemin) }
-      echecs += etat.1
+    for d in demandes {
+      switch d.etat {
+      case .partie: effaces[d.lot].append(d.chemin)
+      case .entamee: echecs.append(Echec(chemin: d.chemin, raison: "Arrêté."))
+      case .attend, .reste: break
+      }
     }
 
     let lignes = lots.enumerated().compactMap { i, lot -> Passage.Ligne? in
@@ -156,15 +153,25 @@ public final class Balai: @unchecked Sendable {
       return Passage.Ligne(
         titre: lot.titre, sort: lot.sort, octets: lot.octets, chemins: Array(partis.prefix(200)), combien: partis.count, corbeille: corbeilles[i])
     }
-    return Passage(id: UUID(), date: Date(), rendu: aEffacer.isEmpty ? 0 : max(0, attendreLaPlace(avant) - avant), lignes: lignes, echecs: echecs)
+    let attendu = lots.reduce(0) { $1.sort == .efface ? $0 + $1.octets : $0 }
+    return Passage(id: UUID(), date: Date(), rendu: demandes.isEmpty ? 0 : max(0, attendreLaPlace(avant, attendu) - avant), lignes: lignes, echecs: echecs)
   }
 
-  /// APFS rend la place un peu après la suppression : on attend que le chiffre se pose, 8 secondes au plus.
-  private func attendreLaPlace(_ avant: Int64) -> Int64 {
-    var libre = Disque.lire(volume).libre, calme = 0
-    for _ in 0..<32 where calme < 4 {
+  private enum Voie { case libre, disparu, fermee(String) }
+
+  /// Ce que la garde et les programmes disent de ce chemin, demandé juste avant d'y toucher.
+  private func voie(_ chemin: String, _ sort: Sort, _ occupation: Occupation) -> Voie {
+    // Déjà disparu : c'est ce qu'on voulait.
+    if let refus = garde.refus(chemin, sort) { return access(chemin, F_OK) == 0 ? .fermee(refus) : .disparu }
+    return occupation.occupant(chemin).map { .fermee("\($0.programme) s’en sert.") } ?? .libre
+  }
+
+  /// D'ordinaire, la place est revenue dès la suppression. Si le compte n'y est pas, on attend que le chiffre se pose, 8 secondes au plus.
+  private func attendreLaPlace(_ avant: Int64, _ attendu: Int64) -> Int64 {
+    var libre = Disque.libre(volume), calme = 0
+    for _ in 0..<32 where calme < 4 && libre - avant < attendu {
       usleep(250_000)
-      let maintenant = Disque.lire(volume).libre
+      let maintenant = Disque.libre(volume)
       calme = abs(maintenant - libre) < 20_000_000 ? calme + 1 : 0
       libre = maintenant
     }
@@ -173,43 +180,152 @@ public final class Balai: @unchecked Sendable {
 
   // MARK: Effacer
 
-  private func effacer(_ chemin: String, _ rates: inout [Echec]) {
-    let dessus = open((chemin as NSString).deletingLastPathComponent, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-    guard dessus >= 0 else { return rates.append(Echec(chemin: chemin, raison: Self.raison(errno))) }
-    defer { close(dessus) }
-    var s = stat()
-    guard fstat(dessus, &s) == 0 else { return rates.append(Echec(chemin: chemin, raison: Self.raison(errno))) }
-    effacer((chemin as NSString).lastPathComponent, dans: dessus, disque: s.st_dev, chemin, &rates)
+  /// Un chemin choisi, et ce qu'il est devenu.
+  private final class Demande {
+    enum Etat { case attend, entamee, partie, reste }
+    let chemin: String, lot: Int
+    var etat = Etat.attend
+    init(_ chemin: String, lot: Int) { (self.chemin, self.lot) = (chemin, lot) }
   }
 
-  /// Descend dossier par dossier, chacun tenu ouvert : même si quelqu'un pose un lien en chemin, on ne sort pas de là où on est entré.
-  private func effacer(_ nom: String, dans dessus: Int32, disque: dev_t, _ chemin: String, _ rates: inout [Echec]) {
-    if verrou.withLock({ arrete }) { return rates.append(Echec(chemin: chemin, raison: "Arrêté.")) }
+  /// Le travail se partage par dossier : un seul gros cache va ainsi aussi vite que mille petits.
+  private enum Tache {
+    case demande(Demande)
+    /// Un élément d'un dossier, qui en est peut-être un lui-même.
+    case element(String, dans: Dossier)
+    /// Des fichiers d'un même dossier, quand il en a trop pour un seul fil.
+    case fichiers(ArraySlice<String>, dans: Dossier)
+  }
+
+  /// Un dossier tenu ouvert tant qu'il reste quelque chose à en retirer : même si quelqu'un pose un lien en chemin, on ne sort pas de là où
+  /// on est entré.
+  private final class Dossier {
+    private(set) var fd: Int32
+    let nom: String
+    let dessus: Dossier?
+    let disque: dev_t
+    let demande: Demande
+    /// Les tâches à finir avant qu'il ne parte à son tour ; la première est de le lire.
+    let attendues = Atomic(1)
+    let intact = Atomic(true)
+
+    init(_ fd: Int32, _ nom: String, sous dessus: Dossier?, disque: dev_t, _ demande: Demande) {
+      self.fd = fd
+      self.nom = nom
+      self.dessus = dessus
+      self.disque = disque
+      self.demande = demande
+    }
+
+    deinit { fermer() }
+
+    func fermer() {
+      if fd >= 0 { close(fd) }
+      fd = -1
+    }
+
+    var chemin: String { dessus.map { $0.chemin + "/" + nom } ?? nom }
+
+    func rater(_ element: String, _ raison: String, _ rates: inout [Echec]) {
+      rates.append(Echec(chemin: chemin + "/" + element, raison: raison))
+      intact.store(false, ordering: .relaxed)
+    }
+  }
+
+  /// Fait une tâche, pose les suivantes, et renvoie le nombre de fichiers retirés.
+  private func effacer(_ tache: Tache, _ occupation: Occupation, _ rates: inout [Echec], _ suite: inout [Tache]) -> Int {
+    switch tache {
+    case .demande(let d):
+      d.etat = .reste
+      switch voie(d.chemin, .efface, occupation) {
+      case .libre: break
+      case .disparu: return 0
+      case .fermee(let raison):
+        rates.append(Echec(chemin: d.chemin, raison: raison))
+        return 0
+      }
+      let dessus = (d.chemin as NSString).deletingLastPathComponent, fd = open(dessus, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+      var s = stat()
+      guard fd >= 0, fstat(fd, &s) == 0 else {
+        rates.append(Echec(chemin: d.chemin, raison: Self.raison(errno)))
+        return 0
+      }
+      d.etat = .entamee
+      return effacer((d.chemin as NSString).lastPathComponent, dans: Dossier(fd, dessus, sous: nil, disque: s.st_dev, d), &rates, &suite)
+    case .element(let nom, let dossier): return effacer(nom, dans: dossier, &rates, &suite)
+    case .fichiers(let noms, let dossier):
+      defer { finir(dossier, &rates) }
+      return retirer(noms, dans: dossier, &rates)
+    }
+  }
+
+  private func effacer(_ nom: String, dans dessus: Dossier, _ rates: inout [Echec], _ suite: inout [Tache]) -> Int {
     var s = stat()
-    guard fstatat(dessus, nom, &s, AT_SYMLINK_NOFOLLOW) == 0 else {
-      if errno != ENOENT { rates.append(Echec(chemin: chemin, raison: Self.raison(errno))) }
-      return
+    guard fstatat(dessus.fd, nom, &s, AT_SYMLINK_NOFOLLOW) == 0 else {
+      if errno != ENOENT { dessus.rater(nom, Self.raison(errno), &rates) }
+      finir(dessus, &rates)
+      return 0
     }
-    guard s.st_dev == disque else { return rates.append(Echec(chemin: chemin, raison: "C’est un autre disque.")) }
-
+    guard s.st_dev == dessus.disque else {
+      dessus.rater(nom, "C’est un autre disque.", &rates)
+      finir(dessus, &rates)
+      return 0
+    }
     guard s.st_mode & S_IFMT == S_IFDIR else {
-      let e = retirer(nom, dans: dessus, 0)
-      if e != 0 { rates.append(Echec(chemin: chemin, raison: Self.raison(e, nom, dans: dessus))) } else { verrou.withLock { faits += 1 } }
-      return
+      defer { finir(dessus, &rates) }
+      return retirer([nom], dans: dessus, &rates)
     }
 
-    var fd = openat(dessus, nom, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-    if fd < 0, errno == EACCES, fchmodat(dessus, nom, 0o700, AT_SYMLINK_NOFOLLOW) == 0 {
-      fd = openat(dessus, nom, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    var fd = openat(dessus.fd, nom, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    if fd < 0, errno == EACCES, fchmodat(dessus.fd, nom, 0o700, AT_SYMLINK_NOFOLLOW) == 0 {
+      fd = openat(dessus.fd, nom, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     }
-    guard fd >= 0 else { return rates.append(Echec(chemin: chemin, raison: Self.raison(errno, nom, dans: dessus))) }
-    let combien = rates.count
-    for enfant in noms(fd) { effacer(enfant, dans: fd, disque: disque, chemin + "/" + enfant, &rates) }
-    close(fd)
-    // Un enfant a résisté : le dossier n'est pas vide, inutile de le dire une seconde fois.
-    guard rates.count == combien else { return }
-    let e = retirer(nom, dans: dessus, AT_REMOVEDIR)
-    if e != 0 { rates.append(Echec(chemin: chemin, raison: Self.raison(e, nom, dans: dessus))) }
+    guard fd >= 0 else {
+      dessus.rater(nom, Self.raison(errno, nom, dans: dessus.fd), &rates)
+      finir(dessus, &rates)
+      return 0
+    }
+    // La tâche reçue de `dessus` se finira avec ce dossier.
+    let ici = Dossier(fd, nom, sous: dessus, disque: dessus.disque, dessus.demande)
+    var fichiers: [String] = []
+    lireNoms(fd) { nom, dossier in
+      if dossier { suite.append(.element(nom, dans: ici)) } else { fichiers.append(nom) }
+    }
+    let paquet = 256
+    for debut in stride(from: paquet, to: fichiers.count, by: paquet) { suite.append(.fichiers(fichiers[debut..<min(debut + paquet, fichiers.count)], dans: ici)) }
+    ici.attendues.add(suite.count, ordering: .relaxed)
+    defer { finir(ici, &rates) }
+    return retirer(fichiers.prefix(paquet), dans: ici, &rates)
+  }
+
+  /// Une tâche de moins pour ce dossier. À la dernière, il est vide : il part, et c'en est une de moins pour celui du dessus.
+  private func finir(_ dossier: Dossier, _ rates: inout [Echec]) {
+    var d = dossier
+    while d.attendues.subtract(1, ordering: .acquiringAndReleasing).newValue == 0 {
+      let intact = d.intact.load(ordering: .relaxed)
+      guard let dessus = d.dessus else {
+        d.demande.etat = intact ? .partie : .reste
+        return
+      }
+      // Encore ouvert, il ne partirait qu'à moitié : macOS le mettrait de côté jusqu'à ce qu'on le ferme.
+      d.fermer()
+      // Un enfant a résisté : le dossier n'est pas vide, inutile de le dire une seconde fois.
+      if intact {
+        let e = retirer(d.nom, dans: dessus.fd, AT_REMOVEDIR)
+        if e != 0 { dessus.rater(d.nom, Self.raison(e, d.nom, dans: dessus.fd), &rates) }
+      } else {
+        dessus.intact.store(false, ordering: .relaxed)
+      }
+      d = dessus
+    }
+  }
+
+  private func retirer(_ noms: ArraySlice<String>, dans dossier: Dossier, _ rates: inout [Echec]) -> Int {
+    noms.reduce(0) { faits, nom in
+      let e = retirer(nom, dans: dossier.fd, 0)
+      if e != 0 { dossier.rater(nom, Self.raison(e, nom, dans: dossier.fd), &rates) }
+      return e == 0 ? faits + 1 : faits
+    }
   }
 
   /// Retire un nom. Un dossier en lecture seule (les paquets de Go) ou un fichier verrouillé demandent un second essai.
@@ -226,17 +342,6 @@ public final class Balai: @unchecked Sendable {
       }
     }
     return unlinkat(dessus, nom, drapeau) == 0 || errno == ENOENT ? 0 : errno
-  }
-
-  private func noms(_ fd: Int32) -> [String] {
-    guard let d = fdopendir(dup(fd)) else { return [] }
-    defer { closedir(d) }
-    var noms: [String] = []
-    while let e = readdir(d) {
-      let nom = withUnsafePointer(to: &e.pointee.d_name) { $0.withMemoryRebound(to: CChar.self, capacity: Int(e.pointee.d_namlen) + 1) { String(cString: $0) } }
-      if nom != "." && nom != ".." { noms.append(nom) }
-    }
-    return noms
   }
 
   /// Ce qu'un `sudo` a laissé dans un cache est à l'administrateur : l'accès complet au disque n'y changerait rien.

@@ -236,15 +236,14 @@ final class Atelier {
       let suivi = suivre { [weak self] in
         guard let self else { return }
         etape = .nettoyage(faits: b.avancement, sur: sur)
-        disque = Disque.lire(lieux.volume)
+        disque = disque.avec(libre: Disque.libre(lieux.volume))
       }
       let p = await enFond { b.balayer(lots) }
       suivi.cancel()
       balai = nil
-      // Ce qui a résisté reste dans la liste.
-      let rates = Set(p.echecs.map(\.chemin))
-      let partis = resultat.morceaux(faits).flatMap(\.1).filter { m in !m.chemins.contains { c in rates.contains { $0 == c || $0.hasPrefix(c + "/") } } }
-      retires.formUnion(partis.filter { m in m.chemins.allSatisfy { !existe($0) } }.map(\.id))
+      // Ce qui a résisté est encore là : il reste dans la liste.
+      let partis = await enFond { resultat.morceaux(faits).flatMap(\.1).filter { !$0.chemins.contains(where: existe) } }
+      retires.formUnion(partis.map(\.id))
       choisir([])
       oublier(partis.flatMap(\.chemins))
       terminer(p)
@@ -283,10 +282,10 @@ final class Atelier {
   /// Retire de la carte et de la liste ce qui n'est plus là.
   private func oublier(_ chemins: [String]) {
     let absents = Set(chemins.filter { !existe($0) })
-    let racine = mesure?.lots[0].enfants.first
+    let racine = mesure?.lots[0].enfants.first, connus = Dictionary(gros.map { ($0.chemin, $0) }) { a, _ in a }
     for c in absents {
       let noeud = racine?.trouver(racine?.chemin == Lieux.duMac.volume ? c : String(c.dropFirst(racine?.chemin.count ?? 0)))
-      partis[c] = (noeud, gros.first { $0.chemin == c })
+      partis[c] = (noeud, connus[c])
       if let ouvert = ici, let noeud, sequence(first: ouvert, next: \.parent).contains(where: { $0 === noeud }) { ici = noeud.parent }
       noeud?.retirer()
     }

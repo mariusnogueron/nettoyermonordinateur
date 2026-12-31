@@ -60,7 +60,7 @@ public final class Exploration: @unchecked Sendable {
     let garde = Garde(lieux), bibliotheque = lieux.chezMoi("Library/")
     // Ceux-là sont l'affaire de Nettoyage et d'Applications.
     let ailleurs = ["Library/Caches", "Library/Unity", "Library/Containers/com.docker.docker", "Library/Application Support/Google/GoogleUpdater", ".cache", ".npm", ".Trash", ".bun", ".local"].map { lieux.chezMoi($0) + "/" }
-    var trouves: [GrosFichier] = []
+    var trouves: [(noeud: Noeud, chemin: String, fin: String)] = []
     func chercher(_ n: Noeud, _ chemin: String) {
       guard n.octets >= seuil, (lieux.maison + "/").hasPrefix(chemin == "/" ? "/" : chemin + "/") || chemin.hasPrefix(lieux.maison + "/"),
         !ailleurs.contains(where: { (chemin + "/").hasPrefix($0) })
@@ -71,17 +71,19 @@ public final class Exploration: @unchecked Sendable {
         for e in n.enfants { chercher(e, chemin == "/" ? "/" + e.nom : chemin + "/" + e.nom) }
         return
       }
-      // Une app rangée dans la Bibliothèque est un morceau d'une autre.
-      let refus = garde.refus(chemin, .corbeille)
-      if let refus, !Garde.conseils.contains(refus) { return }
-      if fin == "app", refus == nil, chemin.hasPrefix(bibliotheque) { return }
-      trouves.append(
-        GrosFichier(
-          chemin: chemin, octets: n.octets, modifie: n.date, ouvert: derniereOuverture(chemin), famille: famille(n.nom), synchronise: estSynchronise(chemin),
-          refus: refus))
+      trouves.append((n, chemin, fin))
     }
     chercher(racine, Self.chemin(racine))
-    return trouves.sorted { $0.octets > $1.octets }
+    // Pour chacun, il faut encore demander à la garde et à Spotlight.
+    return enParallele(trouves) { n, chemin, fin -> GrosFichier? in
+      let refus = garde.refus(chemin, .corbeille)
+      if let refus, !Garde.conseils.contains(refus) { return nil }
+      // Une app rangée dans la Bibliothèque est un morceau d'une autre.
+      if fin == "app", refus == nil, chemin.hasPrefix(bibliotheque) { return nil }
+      return GrosFichier(
+        chemin: chemin, octets: n.octets, modifie: n.date, ouvert: derniereOuverture(chemin), famille: famille(n.nom), synchronise: estSynchronise(chemin),
+        refus: refus)
+    }.compactMap { $0 }.sorted { $0.octets > $1.octets }
   }
 
   private static let paquets: Set<String> = [
@@ -149,7 +151,7 @@ public final class Inventaire: @unchecked Sendable {
     // Les apps d'un même dossier partent ensemble : une seule ligne, au nom de la principale.
     let gardees = Dictionary(grouping: apps.toutes.filter { !$0.identifiant.hasPrefix("com.apple.") }, by: \.racine).values
       .map { ensemble in ensemble.first(where: \.donneSonNom) ?? ensemble[0] }
-    let restes = gardees.map { apps.restes(de: $0, lieux) }
+    let restes = apps.restes(de: gardees, lieux), ouvertures = enParallele(gardees) { derniereOuverture($0.chemin) }
     let mesure = arpenteur.mesurer(gardees.map { [$0.racine] } + restes.flatMap { $0.map { [$0] } })
     var rang = gardees.count
     return zip(gardees, restes).enumerated().map { i, couple in
@@ -159,8 +161,7 @@ public final class Inventaire: @unchecked Sendable {
         return AppMesuree.Reste(chemin: chemin, octets: mesure.lots[rang].octets)
       }
       return AppMesuree(
-        app: app, octets: mesure.lots[i].octets, restes: mesures.sorted { $0.octets > $1.octets },
-        ouverte: derniereOuverture(app.chemin))
+        app: app, octets: mesure.lots[i].octets, restes: mesures.sorted { $0.octets > $1.octets }, ouverte: ouvertures[i])
     }.sorted { $0.total > $1.total }
   }
 }

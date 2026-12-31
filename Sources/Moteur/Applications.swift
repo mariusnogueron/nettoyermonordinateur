@@ -33,10 +33,10 @@ public struct Appli: Identifiable, Hashable, Sendable {
     nom = ((chemin as NSString).lastPathComponent as NSString).deletingPathExtension
     version = fiche["CFBundleShortVersionString"] as? String ?? fiche["CFBundleVersion"] as? String ?? ""
     let dossier = (chemin as NSString).deletingLastPathComponent
-    let voisins = (try? FileManager.default.contentsOfDirectory(atPath: dossier)) ?? []
-    let sien = voisins.first { n in ["désinstaller", "uninstall"].contains { n.precomposedStringWithCanonicalMapping.lowercased().contains($0) } }
     // À la racine d'/Applications, un désinstalleur est celui d'une autre.
-    desinstalleur = (dossier as NSString).lastPathComponent == "Applications" ? nil : sien.map { dossier + "/" + $0 }
+    let voisins = (dossier as NSString).lastPathComponent == "Applications" ? [] : (try? FileManager.default.contentsOfDirectory(atPath: dossier)) ?? []
+    desinstalleur = voisins.first { n in ["désinstaller", "uninstall"].contains { n.precomposedStringWithCanonicalMapping.lowercased().contains($0) } }
+      .map { dossier + "/" + $0 }
     racine = desinstalleur != nil || (dossier as NSString).lastPathComponent == nom ? dossier : chemin
   }
 
@@ -63,16 +63,16 @@ public struct Applications: Sendable {
 
   /// Cherche les apps dans ces dossiers et leurs sous-dossiers, sans entrer dans les apps elles-mêmes.
   public static func installees(_ dossiers: [String]) -> Applications {
-    func chercher(_ dossier: String, _ reste: Int) -> [Appli] {
+    func chercher(_ dossier: String, _ reste: Int) -> [String] {
       let noms = (try? FileManager.default.contentsOfDirectory(atPath: dossier)) ?? []
-      return noms.flatMap { nom -> [Appli] in
+      return noms.flatMap { nom -> [String] in
         let chemin = dossier + "/" + nom
-        if nom.hasSuffix(".app") { return Appli(chemin).map { [$0] } ?? [] }
+        if nom.hasSuffix(".app") { return [chemin] }
         guard reste > 0, !nom.hasPrefix("."), !nom.contains("."), estUnDossier(chemin) else { return [] }
         return chercher(chemin, reste - 1)
       }
     }
-    return Applications(dossiers.flatMap { chercher($0, 2) })
+    return Applications(enParallele(dossiers.flatMap { chercher($0, 2) }) { Appli($0) }.compactMap { $0 })
   }
 
   /// L'app à qui appartient un dossier de la Bibliothèque, d'après son nom : un identifiant (« com.hnc.Discord »), celui d'un de ses
@@ -88,24 +88,29 @@ public struct Applications: Sendable {
     return nil
   }
 
-  /// Ce que `app` a posé dans la Bibliothèque. On ne prend que des noms exacts : « Notion » ne doit pas emporter « Notion Calendar ».
-  public func restes(de app: Appli, _ lieux: Lieux) -> [String] {
+  /// Ce que chacune de ces apps a posé dans la Bibliothèque, lue une seule fois pour toutes.
+  public func restes(de apps: [Appli], _ lieux: Lieux) -> [[String]] {
+    let elements = enParallele(Self.dossiers) { dossier -> [(chemin: String, nom: String)] in
+      let chemin = lieux.chezMoi("Library/" + dossier)
+      return ((try? FileManager.default.contentsOfDirectory(atPath: chemin)) ?? []).map { (chemin + "/" + $0, $0) }
+    }.flatMap { $0 }.map { ($0.chemin, $0.nom, $0.nom.lowercased()) }
+    return enParallele(apps) { restes(de: $0, parmi: elements) }
+  }
+
+  /// On ne prend que des noms exacts : « Notion » ne doit pas emporter « Notion Calendar ».
+  private func restes(de app: Appli, parmi elements: [(chemin: String, nom: String, bas: String)]) -> [String] {
     let id = app.identifiant.lowercased(), nom = app.nom.lowercased()
     // Deux versions de la même app se partagent ces dossiers : ils partent avec la dernière.
     let jumelles = toutes.filter { $0.chemin != app.chemin }
     if id.hasPrefix("com.apple.") || jumelles.contains(where: { $0.identifiant.lowercased() == id }) { return [] }
     let nomPris = jumelles.contains { $0.nom.lowercased() == nom }
-    func aElle(_ element: String) -> Bool {
-      let e = element.lowercased()
+    func aElle(_ element: String, _ e: String) -> Bool {
       if e == id || e.hasPrefix(id + ".") { return proprietaire(element).map { $0.chemin == app.chemin } ?? true }
       // « group.net.whatsapp.WhatsApp.shared », « S8EX82NJP6.com.macpaw.CleanMyMac5 »
       if e.hasSuffix("." + id) || e.contains("." + id + ".") { return true }
       return !nomPris && nom.count > 3 && e == nom
     }
-    return Self.dossiers.flatMap { dossier -> [String] in
-      let chemin = lieux.chezMoi("Library/" + dossier)
-      return ((try? FileManager.default.contentsOfDirectory(atPath: chemin)) ?? []).filter(aElle).map { chemin + "/" + $0 }
-    }.sorted()
+    return elements.filter { aElle($0.nom, $0.bas) }.map(\.chemin).sorted()
   }
 
   private static let dossiers = [

@@ -78,11 +78,13 @@ struct Catalogue {
   var chercheurs = Equipe<(String, Int)>()
 
   func regles() -> [Regle] {
-    // L'ordre compte : un dossier pris par une règle n'est plus proposé par les suivantes.
-    let ouvertes = [claude, anciennesVersions].compactMap { $0 } + creation() + developpement() + mises() + navigateurs() + cachesDApps() + temporaires()
-      + [journaux].compactMap { $0 }
+    // L'ordre compte : un dossier pris par une règle n'est plus proposé par les suivantes. Mais chacune cherche de son côté, toutes à la fois.
+    let ouvertes: [() -> [Regle?]] = [
+      { [claude, anciennesVersions] }, creation, developpement, mises, navigateurs, cachesDApps, temporaires, { [journaux] },
+    ]
     // Celles-ci regardent dans des dossiers que macOS garde. Unity aussi : un projet qu'on n'a pas pu voir ferait passer sa version pour inutile.
-    return lieux.complet ? [corbeille, unity].compactMap { $0 } + ouvertes + [installateurs, archives, docker].compactMap { $0 } : ouvertes
+    let gardees: [() -> [Regle?]] = [{ [corbeille] }, { [unity] }], dernieres: [() -> [Regle?]] = [{ [installateurs, archives, docker] }]
+    return enParallele(lieux.complet ? gardees + ouvertes + dernieres : ouvertes) { $0() }.joined().compactMap { $0 }
   }
 
   // MARK: Chercher des chemins
@@ -322,9 +324,8 @@ struct Catalogue {
     func dans(_ profil: String) -> [String] {
       contenu(profil).filter(CachesChromium.noms.contains).map { profil + "/" + $0 } + deplier(profil, "Service Worker/CacheStorage")
     }
-    var trouves: [(String, String)] = []
-    for nom in contenu(support) where nom != "Adobe" {
-      trouves += dans(support + "/" + nom).map { (nom, $0) }
+    return enParallele(contenu(support).filter { $0 != "Adobe" }) { nom in
+      var trouves = dans(support + "/" + nom).map { (nom, $0) }
       // Les navigateurs rangent un dossier par profil.
       for sous in ["User Data", "Chrome"] where estUnDossier(support + "/" + nom + "/" + sous) {
         let donnees = support + "/" + nom + "/" + sous
@@ -332,8 +333,8 @@ struct Catalogue {
           trouves += dans(profil).map { (sous == "Chrome" ? nom + "/" + sous : nom, $0) }
         }
       }
-    }
-    return trouves
+      return trouves
+    }.flatMap { $0 }
   }
 
   private func temporaires() -> [Regle] {
