@@ -20,13 +20,63 @@ import Testing
     #expect(!mac.existe("Library/Caches/a") && mac.existe("Library/Caches/b/reste") && mac.existe("Documents/precieux"))
   }
 
+  /// Un gros dossier se partage entre les fils, par sous-dossiers et par paquets de fichiers.
+  @Test func videUnGrosDossierJusquAuBout() {
+    for i in 0..<700 { mac.fichier("Library/Caches/a/plat/\(i)", ko: 1) }
+    for i in 0..<300 { mac.fichier("Library/Caches/a/\(i % 6)/\(i % 17)/.cache-\(i)", ko: 1) }
+    mac.dossier(mac.lieux.chezMoi("Library/Caches/a/vide/encore/vide"))
+    mac.fichier("Library/Caches/b/reste")
+    let b = mac.balai(), p = b.balayer([lot("Library/Caches/a")])
+    #expect(p.echecs.isEmpty && p.lignes[0].combien == 1 && b.avancement == 1000)
+    #expect(!mac.existe("Library/Caches/a") && mac.existe("Library/Caches/b/reste"))
+  }
+
+  /// Ce qui l'entoure s'en va, les dossiers au-dessus restent, et un seul message le dit.
+  @Test func unSeulFichierQuiResisteNEmportePasLeReste() {
+    for i in 0..<40 { mac.fichier("Library/Caches/a/\(i % 4)/\(i % 3)/\(i)", ko: 1) }
+    let tenace = mac.fichier("Library/Caches/a/1/tenace/x", ko: 1), garde = (tenace as NSString).deletingLastPathComponent
+    mac.fichier("Library/Caches/b/x", ko: 1)
+    // Une interdiction que changer les droits du dossier ne lève pas.
+    let interdit = acl_from_text("!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:deny:delete_child\n")
+    #expect(acl_set_file(garde, ACL_TYPE_EXTENDED, interdit) == 0)
+    let p = mac.balai().balayer([lot("Library/Caches/a", "Library/Caches/b")])
+    #expect(p.echecs.map(\.chemin) == [tenace])
+    #expect(p.lignes.map(\.chemins) == [[mac.lieux.chezMoi("Library/Caches/b")]])
+    #expect(mac.inventaire().filter { $0.hasPrefix("maison/Library/Caches/") } == Set(["a", "a/1", "a/1/tenace", "a/1/tenace/x"].map { "maison/Library/Caches/" + $0 }))
+    acl_set_file(garde, ACL_TYPE_EXTENDED, acl_init(1))
+    #expect(mac.balai().balayer([lot("Library/Caches/a")]).echecs.isEmpty && !mac.existe("Library/Caches/a"))
+  }
+
+  @Test func neCommenceRienUneFoisArrete() {
+    mac.fichier("Library/Caches/a/x")
+    let b = mac.balai()
+    b.arreter()
+    let p = b.balayer([lot("Library/Caches/a")])
+    #expect(p.lignes.isEmpty && p.echecs.isEmpty && mac.existe("Library/Caches/a/x"))
+  }
+
+  /// Des dossiers l'un dans l'autre ne se découvrent qu'un par un : il reste toujours de quoi être interrompu.
+  @Test func ditCeQuUnArretALaisseEnRoute() {
+    var profond = "Library/Caches/a"
+    for i in 0..<200 { mac.fichier(profond + "/\(i)", ko: 1); profond += "/d" }
+    let b = mac.balai()
+    let suivi = Thread { while b.avancement == 0 { usleep(50) }; b.arreter() }
+    suivi.start()
+    let p = b.balayer([lot("Library/Caches/a")])
+    #expect(b.avancement > 0 && b.avancement < 200)
+    #expect(p.lignes.isEmpty && p.echecs == [Echec(chemin: mac.lieux.chezMoi("Library/Caches/a"), raison: "Arrêté.")])
+    #expect(mac.balai().balayer([lot("Library/Caches/a")]).echecs.isEmpty && !mac.existe("Library/Caches/a"))
+  }
+
   @Test func neSuitPasUnLienVersAilleurs() {
     mac.fichier("Documents/precieux/memoire")
     mac.fichier("Library/Caches/a/x")
     symlink(mac.lieux.chezMoi("Documents/precieux"), mac.lieux.chezMoi("Library/Caches/a/lien"))
     symlink(mac.lieux.chezMoi("Documents/precieux/memoire"), mac.lieux.chezMoi("Library/Caches/a/lien2"))
-    #expect(mac.balai().balayer([lot("Library/Caches/a")]).echecs.isEmpty)
-    #expect(!mac.existe("Library/Caches/a") && mac.existe("Documents/precieux/memoire"))
+    // Choisi lui-même, un lien part seul.
+    symlink(mac.lieux.chezMoi("Documents/precieux"), mac.lieux.chezMoi("Library/Caches/lien"))
+    #expect(mac.balai().balayer([lot("Library/Caches/a", "Library/Caches/lien")]).echecs.isEmpty)
+    #expect(!mac.existe("Library/Caches/a") && !mac.existe("Library/Caches/lien") && mac.existe("Documents/precieux/memoire"))
   }
 
   @Test func laisseCeQuiEstDevenuOccupe() {
@@ -41,7 +91,8 @@ import Testing
   @Test func refuseCeQueLaGardeRefuse() {
     mac.fichier("Documents/precieux")
     mac.fichier("Library/Caches/a")
-    let p = mac.balai().balayer([lot("Documents/precieux"), lot("Library")])
+    // Le troisième a disparu depuis l'analyse : il n'y a rien à en dire.
+    let p = mac.balai().balayer([lot("Documents/precieux"), lot("Library"), lot("Library/Caches/parti")])
     #expect(mac.existe("Documents/precieux"))
     #expect(p.lignes.isEmpty && p.echecs.count == 2)
   }
@@ -49,6 +100,8 @@ import Testing
   @Test func effaceUnDossierEnLectureSeuleEtUnFichierVerrouille() {
     mac.fichier("Library/Caches/go/mod/a")
     chmod(mac.lieux.chezMoi("Library/Caches/go/mod"), 0o500)
+    mac.fichier("Library/Caches/go/ferme/a")
+    chmod(mac.lieux.chezMoi("Library/Caches/go/ferme"), 0)
     let verrouille = mac.fichier("Library/Caches/go/verrou")
     chflags(verrouille, UInt32(UF_IMMUTABLE))
     #expect(mac.balai().balayer([lot("Library/Caches/go")]).echecs.isEmpty)
@@ -133,9 +186,9 @@ import Testing
     let dossier = vraiChemin(NSTemporaryDirectory())! + "/nettoyermonordinateur-image-" + UUID().uuidString.prefix(8)
     try FileManager.default.createDirectory(atPath: dossier + "/volume", withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(atPath: dossier) }
-    #expect(lancer("/usr/bin/hdiutil", "create", "-size", "900m", "-type", "SPARSE", "-fs", "APFS", "-volname", "Essai", dossier + "/disque") == 0)
-    #expect(lancer("/usr/bin/hdiutil", "attach", dossier + "/disque.sparseimage", "-nobrowse", "-mountpoint", dossier + "/volume") == 0)
-    defer { _ = lancer("/usr/bin/hdiutil", "detach", dossier + "/volume", "-force") }
+    #expect(try lancer("/usr/bin/hdiutil", "create", "-size", "900m", "-type", "SPARSE", "-fs", "APFS", "-volname", "Essai", dossier + "/disque") == 0)
+    #expect(try lancer("/usr/bin/hdiutil", "attach", dossier + "/disque.sparseimage", "-nobrowse", "-mountpoint", dossier + "/volume") == 0)
+    defer { _ = try? lancer("/usr/bin/hdiutil", "detach", dossier + "/volume", "-force") }
 
     let mac = FauxMac(dossier + "/volume", volume: dossier + "/volume")
     let paquet = mac.fichier(".cache/uv/archive-v0/numpy/lib", ko: 80 << 10)
@@ -161,13 +214,35 @@ import Testing
     #expect(mac.existe("projet/.venv/numpy") && mac.existe("Documents/precieux"))
   }
 
-  private func lancer(_ outil: String, _ arguments: String...) -> Int32 {
+  /// Un disque branché dans un cache, ou au milieu des projets, n'est pas à ce Mac : on n'y touche pas, on n'y cherche rien.
+  @Test func laisseUnAutreDisque() throws {
+    let mac = FauxMac(), image = mac.racine + "/disque", cache = mac.lieux.chezMoi("Library/Caches/a/disque"), projets = mac.lieux.chezMoi("projets")
+    #expect(try lancer("/usr/bin/hdiutil", "create", "-size", "10m", "-type", "SPARSE", "-fs", "HFS+", "-volname", "Autre", image) == 0)
+    func brancher(_ ou: String) throws { #expect(try lancer("/usr/bin/hdiutil", "attach", image + ".sparseimage", "-nobrowse", "-mountpoint", ou) == 0) }
+    for d in [cache, projets] { mac.dossier(d) }
+    mac.fichier("Library/Caches/a/profond/x", ko: 1)
+
+    try brancher(cache)
+    defer { for d in [cache, projets] { _ = try? lancer("/usr/bin/hdiutil", "detach", d, "-force") } }
+    let precieux = mac.fichier(cache + "/jeu/ProjectSettings/ProjectVersion.txt", ko: 1)
+    let p = mac.balai().balayer([Lot(titre: "a", sort: .efface, octets: 0, chemins: [mac.lieux.chezMoi("Library/Caches/a")])])
+    #expect(p.echecs == [Echec(chemin: cache, raison: "C’est un autre disque.")])
+    #expect(mac.existe(precieux) && !mac.existe("Library/Caches/a/profond"))
+
+    #expect(try lancer("/usr/bin/hdiutil", "detach", cache, "-force") == 0)
+    try brancher(projets)
+    #expect(mac.existe("projets/jeu/ProjectSettings/ProjectVersion.txt"))
+    mac.fichier("cours/jeu/ProjectSettings/ProjectVersion.txt", ko: 1)
+    #expect(projetsUnity(mac.lieux.maison, avec: Equipe()) == [mac.lieux.chezMoi("cours/jeu")])
+  }
+
+  private func lancer(_ outil: String, _ arguments: String...) throws -> Int32 {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: outil)
     p.arguments = arguments
     p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
-    try? p.run()
+    try p.run()
     p.waitUntilExit()
     return p.terminationStatus
   }

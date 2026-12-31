@@ -1,5 +1,8 @@
 /// Des fils qui se partagent une pile de dossiers à visiter, chacun en ajoutant de nouveaux. Leurs fils à eux plutôt que ceux de Dispatch :
 /// ils attendent surtout le disque, et lisent sans rien télécharger d'iCloud.
+///
+/// Une seule pile pour tous : les fils restent voisins dans l'arborescence, et le noyau garde si peu de métadonnées en mémoire (64 Mo) qu'une
+/// pile par fil en fait relire un quart de plus sur le disque.
 import Darwin
 import Foundation
 
@@ -71,22 +74,35 @@ final class Equipe<Tache>: @unchecked Sendable {
   }
 }
 
+/// Fait un même travail sur chaque élément, sur tous les cœurs, et rend les résultats dans l'ordre.
+func enParallele<E, T>(_ elements: [E], parPaquetsDe taille: Int = 1, _ travail: (E) -> T) -> [T] {
+  let paquets = (elements.count + taille - 1) / taille
+  return [T](unsafeUninitializedCapacity: elements.count) { place, combien in
+    nonisolated(unsafe) let debut = place.baseAddress
+    DispatchQueue.concurrentPerform(iterations: paquets) { p in
+      for i in p * taille..<min((p + 1) * taille, elements.count) { (debut! + i).initialize(to: travail(elements[i])) }
+    }
+    combien = elements.count
+  }
+}
+
 /// Les projets Unity d'un dossier : ceux qui ont un `ProjectSettings/ProjectVersion.txt`.
 func projetsUnity(_ racine: String, avec equipe: Equipe<(String, Int)>, profondeur: Int = 9, fils: Int = 8) -> [String] {
   let ignores: Set<String> = [
     "node_modules", "Library", ".git", ".venv", ".Trash", "Temp", "PackageCache", ".cache", ".npm", ".bun", ".local", "site-packages", "Assets",
   ]
   var projets: [String] = []
-  equipe.visiter([(racine, profondeur)], fils: fils, etat: { [String]() }) { tache, trouves, tampon, suite in
+  equipe.visiter([(racine, profondeur)], fils: fils, etat: { [String]() }) { tache, trouves, _, suite in
     let (dossier, reste) = tache
     var lus = 0
+    // Ni un autre disque, ni ce qui est resté dans le nuage.
+    guard reste == profondeur || attributs(dossier).map({ !$0.estMontage && !$0.estDansLeNuage }) ?? false else { return 0 }
     let fd = open(dossier, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
     guard fd >= 0 else { return 0 }
     defer { close(fd) }
-    _ = lireDossier(fd, tampon) { nom, f in
+    lireNoms(fd) { nom, estDossier in
       lus += 1
-      guard f.estDossier, !f.estMontage, !f.estDansLeNuage else { return }
-      let nom = String(cString: nom)
+      guard estDossier else { return }
       if nom == "ProjectSettings" { trouves.append(dossier) }
       if reste > 0, !ignores.contains(nom), !nom.hasSuffix(".app"), !nom.hasSuffix(".photoslibrary") { suite.append((dossier + "/" + nom, reste - 1)) }
     }

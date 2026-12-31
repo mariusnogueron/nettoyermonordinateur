@@ -1,6 +1,6 @@
 # NettoyerMonOrdinateur
 
-Un CleanMyMac gratuit, traduit mot à mot.
+Un CleanMyMac gratuit.
 
 L’app trouve ce qui prend de la place sur ton Mac, coche ce qui se supprime sans risque et te laisse choisir le reste. Elle n’envoie rien sur internet.
 

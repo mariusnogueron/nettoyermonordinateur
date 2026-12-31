@@ -25,6 +25,8 @@ import Testing
     "Library/Application Support/Dia/User Data/Default/Cookies", "Library/Containers/com.exemple.app/Data/Documents", "Library/Keychains/login.keychain-db",
     "Library/Containers/com.apple.mediaanalysisd/Data/Library/Caches/modeles", ".ssh/id_ed25519", ".claude/projects/memoire.md", ".zshrc",
     "Library/Caches/CloudKit/session", "Library/Application Support/Adobe/Cache", "Library/Mobile Documents/com~apple~CloudDocs/note.txt",
+    // Leur nom commence comme un dossier qu'on vide, et s'arrête là.
+    ".npmrc", ".cache-a-moi/x", "Library/Logs de voyage/jour-1",
   ])
   func neTouchePasAuReste(_ chemin: String) {
     let c = mac.fichier(chemin)
@@ -64,6 +66,21 @@ import Testing
     #expect(garde.refus(mac.lieux.chezMoi("Library/Caches/lien"), .efface) == nil)
   }
 
+  /// Pendant une analyse, la garde regarde une seule fois chaque dossier. Ses réponses doivent rester les mêmes.
+  @Test func repondPareilEnSeSouvenantDesDossiers() {
+    mac.fichier("Documents/precieux/tout")
+    mac.fichier("projets/site/.git/HEAD")
+    mac.fichier("Library/Caches/com.exemple.app/a")
+    mac.fichier("Library/Caches/CloudKit/session")
+    symlink(mac.lieux.chezMoi("Documents"), mac.lieux.chezMoi("Library/Caches/lien"))
+    let m = mac.lieux.maison
+    let chemins = (mac.inventaire().map { mac.racine + "/" + $0 } + ["/", "", "relatif/a", "/usr", "/usr/bin/true", "/Applications", "/System/Volumes/VM/x"]
+      + ["/Library/Caches/lien/precieux", "/Library/Caches/absent/a", "/Library/Caches/../Caches/a", "/Library/Caches//a", "/Library/Caches/a/"].map { m + $0 })
+    let connus = Garde.dessus(de: chemins)
+    for c in chemins { for s in [Sort.efface, .corbeille] { #expect(garde.refus(c, s, connus) == garde.refus(c, s), "\(c)") } }
+    #expect(chemins.contains { garde.refus($0, .efface, connus) == nil })
+  }
+
   @Test func laCorbeillePrendLesFichiersPasLesFondations() {
     #expect(garde.refus(mac.fichier("Downloads/film.mov"), .corbeille) == nil)
     #expect(garde.refus(mac.app("Exemple", "com.exemple.app").chemin, .corbeille) == nil)
@@ -73,6 +90,12 @@ import Testing
     #expect(garde.refus(mac.fichier(mac.lieux.applications[0] + "/Exemple.app/Contents/Resources/x"), .corbeille) != nil)
     #expect(garde.refus("/usr/bin/true", .corbeille) != nil)
     #expect(garde.refus("/System/Applications/Mail.app", .corbeille) != nil)
+  }
+
+  @Test func neJettePasCeQuiContientUnFichierProtege() {
+    mac.fichier(".docker/config.json")
+    #expect(garde.refus(mac.lieux.chezMoi(".docker"), .corbeille) != nil)
+    #expect(garde.refus(mac.fichier(".docker-essai/x"), .corbeille) == nil)
   }
 
   @Test func neJettePasUnDossierQueSyncthingTient() {

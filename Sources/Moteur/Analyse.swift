@@ -81,20 +81,28 @@ public final class Analyse: @unchecked Sendable {
   /// Bloque jusqu'à la fin : à appeler hors du fil principal.
   public func lancer() -> Resultat {
     let debut = Date()
-    let occupation = Occupation.relever()
-    let apps = Applications.installees(lieux.applications)
+    var occupation: Occupation!, apps: Applications!
+    DispatchQueue.concurrentPerform(iterations: 2) { i in
+      if i == 0 { occupation = Occupation.relever() } else { apps = Applications.installees(lieux.applications) }
+    }
     return lancer(Catalogue(lieux: lieux, apps: apps, occupation: occupation, chercheurs: chercheurs).regles(), occupation, debut)
   }
 
   func lancer(_ regles: [Regle], _ occupation: Occupation, _ debut: Date = Date()) -> Resultat {
+    /// La date depuis laquelle rien ne doit avoir bougé, pour une règle qui le demande.
+    func limite(_ r: Regle) -> Int64? { r.repos == 0 ? nil : Int64(debut.timeIntervalSince1970 - r.repos * 86400) }
+
     // 1. Ce qui passe la garde, chaque chemin une seule fois : deux règles peuvent se partager les mêmes, selon leur âge.
+    let candidats = regles.flatMap { r in r.morceaux.map { (r.sort, $0.chemins) } }, connus = Garde.dessus(de: candidats.flatMap(\.1))
+    var permis = enParallele(candidats, parPaquetsDe: 64) { sort, chemins in !chemins.contains { garde.refus($0, sort, connus) != nil } }.makeIterator()
     var rangs: [String: Int] = [:]
     var lots: [[String]] = []
+    var calmes: [Int64?] = []
     var preparees: [(regle: Regle, ouverte: Appli?, rangs: [(Int, Regle.Morceau)], laisses: Int, par: String?)] = []
     for r in regles {
       let ouverte = r.apps.first { occupation.enMarche($0.chemin) }
       var siens: [(Int, Regle.Morceau)] = [], laisses = 0, par: String?
-      for m in r.morceaux where !m.chemins.contains(where: { garde.refus($0, r.sort) != nil }) {
+      for m in r.morceaux where permis.next()! {
         if ouverte == nil, let p = m.chemins.lazy.compactMap(occupation.occupant).first {
           laisses += 1
           par = par ?? p.programme
@@ -104,13 +112,17 @@ public final class Analyse: @unchecked Sendable {
         if rang == lots.count {
           rangs[m.chemins[0]] = rang
           lots.append(m.chemins)
+          calmes.append(limite(r))
+        } else {
+          // La règle la moins exigeante décide : un lot qui sert encore à l'une d'elles se lit en entier.
+          calmes[rang] = calmes[rang].flatMap { c in limite(r).map { max(c, $0) } }
         }
         siens.append((rang, m))
       }
       preparees.append((r, ouverte, siens, laisses, par))
     }
 
-    let mesure = arpenteur.mesurer(lots)
+    let mesure = arpenteur.mesurer(lots, calmes: calmes)
 
     // 2. Chaque morceau va à la première règle qui le veut. Celle d'après n'a ni lui, ni ce qu'il contient, ni ce qui le contient.
     var pris = Pris()
@@ -118,7 +130,7 @@ public final class Analyse: @unchecked Sendable {
       var siens: [Morceau] = []
       for (rang, m) in p.rangs {
         let n = mesure.lots[rang]
-        let calme = p.regle.repos == 0 || (n.activite < Int64(debut.timeIntervalSince1970 - p.regle.repos * 86400) && !n.prise)
+        let calme = limite(p.regle).map { n.activite < $0 && !n.prise } ?? true
         guard calme, !(p.regle.sansDocument && n.document), n.octets > 0 || n.fichiers > 0, m.chemins.allSatisfy(pris.libre) else { continue }
         m.chemins.forEach { pris.ajouter($0) }
         siens.append(Morceau(id: rang, nom: m.nom, chemins: m.chemins, octets: n.octets, fichiers: n.fichiers, date: n.date))
@@ -153,23 +165,18 @@ public final class Analyse: @unchecked Sendable {
 
 /// Les chemins déjà attribués à une règle.
 private struct Pris {
-  private var chemins: Set<String> = []
+  private var chemins: Set<Substring> = []
   /// Tous les dossiers au-dessus d'un chemin pris.
-  private var dessus: Set<String> = []
+  private var dessus: Set<Substring> = []
 
   func libre(_ chemin: String) -> Bool {
-    if chemins.contains(chemin) || dessus.contains(chemin) { return false }
-    var c = chemin as NSString
-    while c.length > 1 {
-      c = c.deletingLastPathComponent as NSString
-      if chemins.contains(c as String) { return false }
-    }
-    return true
+    let c = Substring(chemin)
+    return !chemins.contains(c) && !dessus.contains(c) && !sequence(first: c, next: \.dossier).dropFirst().contains(where: chemins.contains)
   }
 
   mutating func ajouter(_ chemin: String) {
-    chemins.insert(chemin)
-    var c = (chemin as NSString).deletingLastPathComponent
-    while c.count > 1, dessus.insert(c).inserted { c = (c as NSString).deletingLastPathComponent }
+    chemins.insert(Substring(chemin))
+    var c = chemin.dossier
+    while let d = c, dessus.insert(d).inserted { c = d.dossier }
   }
 }
